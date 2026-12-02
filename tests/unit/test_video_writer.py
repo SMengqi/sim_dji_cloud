@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from sim_dji_cloud.recorder.video_writer import VideoWriter
 
@@ -1879,3 +1882,303 @@ def test_sanity_rejected_back_calc_still_keeps_manifest_video(tmp_path: Path):
     )
     assert block["started_at_recv_ms"] == expected_launch_ms
     assert block["popen_at_recv_ms"] == expected_launch_ms
+
+
+# ---------------------------------------------------------------------------
+# 20. 停止录制后把分片 mp4 就地重封装成普通 mp4。
+#     录制用 ``-movflags frag_keyframe``（抗崩溃），但分片 mp4 的 moov 只登记
+#     第一个 GOP：DJI Dock 30fps / 1s GOP 下 nb_frames=30，OpenCV 读 30 帧就停
+#     （2026-12-01 同事反馈）。stop() 收尾时用 ``-c copy`` 重封装到临时文件，
+#     校验通过后原子替换原文件；任何一步失败都保留原分片文件。
+# ---------------------------------------------------------------------------
+
+def _stub_remux(*, nb_frames="6130", duration_s="95.0", ffmpeg_rc=0,
+                ffmpeg_exc: Exception | None = None, calls: list | None = None):
+    """subprocess.run 的 side_effect：按 cmd[0] 分派 ffmpeg(重封装) / ffprobe。
+
+    ffmpeg 成功时在 cmd[-1]（临时文件）写入 b"PLAIN"，模拟重封装产物。
+    ffprobe：校验调用回 nb_frames / duration 两行，定锚调用只回时长。
+    """
+    def side_effect(cmd, *args, **kwargs):
+        if calls is not None:
+            calls.append(list(cmd))
+        result = MagicMock()
+        result.stderr = ""
+        if cmd[0] == "ffmpeg":
+            if ffmpeg_exc is not None:
+                # 真实 ffmpeg 超时/被杀时可能已经写了一半临时文件
+                Path(cmd[-1]).write_bytes(b"HALF")
+                raise ffmpeg_exc
+            result.returncode = ffmpeg_rc
+            result.stdout = ""
+            if ffmpeg_rc == 0:
+                Path(cmd[-1]).write_bytes(b"PLAIN")
+            else:
+                Path(cmd[-1]).write_bytes(b"HALF")
+            return result
+        result.returncode = 0
+        if any("nb_frames" in str(a) for a in cmd):
+            # 重封装产物校验：帧数 + 时长
+            result.stdout = f"nb_frames={nb_frames}\nduration={duration_s}\n"
+        else:
+            # 定锚用的 _probe_duration_ms：只有时长
+            result.stdout = f"{duration_s}\n"
+        return result
+    return side_effect
+
+
+def _writer_with_segments(tmp_path: Path, segs: list[dict], **kwargs) -> VideoWriter:
+    video_dir = tmp_path / "video"
+    vw = VideoWriter("rtmp://x/live/y", video_dir, **kwargs)
+    vw._segments = segs
+    for s in segs:
+        (video_dir / s["file"]).write_bytes(b"FRAGMENTED")
+    return vw
+
+
+def test_remux_replaces_fragmented_file_in_place(tmp_path: Path):
+    calls: list = []
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(calls=calls)):
+        vw._remux_segments_to_plain_mp4()
+
+    video_dir = tmp_path / "video"
+    # 同名覆盖：文件名不变，内容换成重封装产物，不留临时文件
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"PLAIN"
+    assert not list(video_dir.glob("*.tmp"))
+    assert vw._segments[0]["remuxed"] is True
+    # 锚点 / 时长保持重封装前的值（定锚在重封装之前完成）
+    assert vw._segments[0]["ffmpeg_start_wall_ms"] == 1000
+    assert vw._segments[0]["duration_ms"] == 95_000
+
+    ffmpeg_cmds = [c for c in calls if c[0] == "ffmpeg"]
+    assert len(ffmpeg_cmds) == 1
+    cmd = ffmpeg_cmds[0]
+    assert cmd[cmd.index("-i") + 1] == str(video_dir / "main_1000.mp4")
+    assert cmd[cmd.index("-c") + 1] == "copy"
+    movflags = cmd[cmd.index("-movflags") + 1]
+    assert "faststart" in movflags
+    assert "frag" not in movflags, "重封装产物必须是普通 mp4，不能再带分片 flag"
+    # 临时文件扩展名不是 .mp4，所以必须显式 -f mp4
+    assert cmd[cmd.index("-f") + 1] == "mp4"
+    assert not cmd[-1].endswith(".mp4")
+    assert Path(cmd[-1]).parent == video_dir, "临时文件须同目录（同文件系统才能原子替换）"
+
+
+def test_remux_ffmpeg_failure_keeps_original(tmp_path: Path):
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(ffmpeg_rc=1)):
+        vw._remux_segments_to_plain_mp4()
+
+    video_dir = tmp_path / "video"
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+    assert not list(video_dir.glob("*.tmp")), "失败后必须清掉半成品临时文件"
+    assert vw._segments[0]["remuxed"] is False
+
+
+def test_remux_timeout_keeps_original(tmp_path: Path):
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    exc = subprocess.TimeoutExpired(cmd="ffmpeg", timeout=20)
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(ffmpeg_exc=exc)):
+        vw._remux_segments_to_plain_mp4()
+
+    video_dir = tmp_path / "video"
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+    assert not list(video_dir.glob("*.tmp"))
+    assert vw._segments[0]["remuxed"] is False
+
+
+def test_remux_ffmpeg_missing_keeps_original(tmp_path: Path):
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=FileNotFoundError("ffmpeg")):
+        vw._remux_segments_to_plain_mp4()   # 不能抛
+    assert (tmp_path / "video" / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+    assert vw._segments[0]["remuxed"] is False
+
+
+def test_remux_rejected_when_output_has_no_frames(tmp_path: Path):
+    """ffmpeg rc=0 但产物帧数为 0（校验不过）→ 不替换。"""
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(nb_frames="0")):
+        vw._remux_segments_to_plain_mp4()
+    video_dir = tmp_path / "video"
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+    assert not list(video_dir.glob("*.tmp"))
+    assert vw._segments[0]["remuxed"] is False
+
+
+def test_remux_rejected_when_output_much_shorter(tmp_path: Path):
+    """产物时长比原文件短一大截（95s → 40s）说明丢了数据 → 不替换。"""
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(duration_s="40.0")):
+        vw._remux_segments_to_plain_mp4()
+    assert (tmp_path / "video" / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+    assert vw._segments[0]["remuxed"] is False
+
+
+def test_remux_accepts_small_duration_shrink(tmp_path: Path):
+    """实测分片 mp4 头里的时长比重封装后多 ~270ms（204.598 → 204.331），
+    这种小差异必须放行。"""
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 204_598)])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(duration_s="204.331312")):
+        vw._remux_segments_to_plain_mp4()
+    assert (tmp_path / "video" / "main_1000.mp4").read_bytes() == b"PLAIN"
+    assert vw._segments[0]["remuxed"] is True
+
+
+def test_remux_all_real_segments_skips_empty_shells(tmp_path: Path):
+    """多段录制：每个有帧的段都重封装；无帧空壳不碰。"""
+    calls: list = []
+    vw = _writer_with_segments(tmp_path, [
+        _seg("main_1000.mp4", 900, 1000, 5000),
+        _seg("main_20000.mp4", 19000, 20000, 3000),
+        _seg("main_30000.mp4", 29000, 30000, None, had_frames=False),
+    ])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(duration_s="5.0", calls=calls)):
+        vw._remux_segments_to_plain_mp4()
+    video_dir = tmp_path / "video"
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"PLAIN"
+    assert (video_dir / "main_20000.mp4").read_bytes() == b"PLAIN"
+    assert (video_dir / "main_30000.mp4").read_bytes() == b"FRAGMENTED"
+    assert len([c for c in calls if c[0] == "ffmpeg"]) == 2
+
+
+def test_remux_disabled_runs_nothing(tmp_path: Path):
+    calls: list = []
+    vw = _writer_with_segments(
+        tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)], remux_on_stop=False)
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(calls=calls)):
+        vw._remux_segments_to_plain_mp4()
+    assert calls == []
+    assert (tmp_path / "video" / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+
+
+def test_remux_skipped_while_ffmpeg_still_alive(tmp_path: Path):
+    """SIGKILL 后 ffmpeg 仍没退（内核 D 状态）时文件还可能在被写，不能替换。"""
+    calls: list = []
+    vw = _writer_with_segments(tmp_path, [_seg("main_1000.mp4", 900, 1000, 95_000)])
+    vw._proc = _running_proc()
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(calls=calls)):
+        vw._remux_segments_to_plain_mp4()
+    assert calls == []
+    assert (tmp_path / "video" / "main_1000.mp4").read_bytes() == b"FRAGMENTED"
+
+
+def test_remux_total_budget_shared_across_segments(tmp_path: Path):
+    """重封装总耗时受 remux_timeout_s 约束（docker stop 宽限 40s）：预算用完后
+    剩下的段不再启动 ffmpeg，保留分片文件。"""
+    calls: list = []
+    vw = _writer_with_segments(tmp_path, [
+        _seg("main_1000.mp4", 900, 1000, 5000),
+        _seg("main_20000.mp4", 19000, 20000, 5000),
+    ], remux_timeout_s=20.0)
+    # monotonic: 起点 0 → 第一段开始前 0 → 第二段开始前已到 25s（超预算）
+    ticks = iter([0.0, 0.0, 25.0, 25.0, 25.0])
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(duration_s="5.0", calls=calls)), \
+         patch("sim_dji_cloud.recorder.video_writer.time.monotonic",
+               side_effect=lambda: next(ticks, 25.0)):
+        vw._remux_segments_to_plain_mp4()
+    video_dir = tmp_path / "video"
+    assert (video_dir / "main_1000.mp4").read_bytes() == b"PLAIN"
+    assert (video_dir / "main_20000.mp4").read_bytes() == b"FRAGMENTED"
+    ffmpeg_cmds = [c for c in calls if c[0] == "ffmpeg"]
+    assert len(ffmpeg_cmds) == 1
+
+
+def test_stop_remuxes_after_anchor_and_records_flag_in_timing(tmp_path: Path):
+    """端到端：stop() 先定锚改名，再对最终文件名重封装，timing.json 记 remuxed。"""
+    video_dir = tmp_path / "video"
+    launched_event = threading.Event()
+    times = iter([1000.000, 1000.034, 1100.000])
+    calls: list = []
+
+    def popen_side_effect(*args, **kwargs):
+        out_path = Path(args[0][-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"FRAGMENTED")
+        proc = _running_proc(stdout=_progress_stdout(b"out_time_us=33333\n"))
+        # SIGINT 后进程真的退出（poll 不再是 None）
+        proc.send_signal.side_effect = lambda *_a, **_k: setattr(
+            proc.poll, "return_value", 0)
+        launched_event.set()
+        return proc
+
+    with patch("sim_dji_cloud.recorder.video_writer.subprocess.Popen",
+               side_effect=popen_side_effect), \
+         patch("sim_dji_cloud.recorder.video_writer.subprocess.run",
+               side_effect=_stub_remux(duration_s="95.0", calls=calls)), \
+         patch("sim_dji_cloud.recorder.video_writer.time.time",
+               side_effect=lambda: next(times, 1100.000)):
+        vw = VideoWriter("rtmp://example/live/abc", video_dir,
+                         retry_interval_s=0.001, success_min_seconds=10.0)
+        vw.start()
+        assert launched_event.wait(timeout=2.0)
+        vw.stop()
+
+    # exit_wall(1100000) - duration(95000) = 1005000
+    final = video_dir / "main_1005000.mp4"
+    assert final.read_bytes() == b"PLAIN"
+    ffmpeg_cmds = [c for c in calls if c[0] == "ffmpeg"]
+    assert len(ffmpeg_cmds) == 1
+    assert ffmpeg_cmds[0][ffmpeg_cmds[0].index("-i") + 1] == str(final), (
+        "重封装必须在定锚改名之后，针对最终文件名")
+    seg = json.loads((video_dir / "main.timing.json").read_text())["segments"][0]
+    assert seg["file"] == "main_1005000.mp4"
+    assert seg["ffmpeg_start_wall_ms"] == 1_005_000
+    assert seg["remuxed"] is True
+    assert vw.manifest_video_block(duration_ms=100_000)["file"] == "video/main_1005000.mp4"
+
+
+def test_recording_cmd_stays_fragmented():
+    """录制阶段保持分片写入（ffmpeg 被杀时已写分片仍可读），普通 mp4 只在
+    收尾重封装时产生。"""
+    cmd = _cmd_for_source("rtmp://x/live/y")
+    assert "frag_keyframe" in cmd[cmd.index("-movflags") + 1]
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="needs real ffmpeg + ffprobe",
+)
+def test_remux_real_ffmpeg_fixes_nb_frames(tmp_path: Path):
+    """真 ffmpeg：按录制同款 movflags 造一个分片 mp4（moov 只含首个 GOP），
+    重封装后 nb_frames 应等于全部帧数。"""
+    video_dir = tmp_path / "video"
+    video_dir.mkdir()
+    src = video_dir / "main_1000.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc=size=160x120:rate=10", "-frames:v", "50",
+         "-c:v", "mpeg4", "-g", "10",
+         "-movflags", "+faststart+frag_keyframe", "-f", "mp4", str(src)],
+        check=True, timeout=25,
+    )
+
+    def nb_frames(p: Path) -> int:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(p)],
+            capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+        return int(out)
+
+    assert nb_frames(src) == 10, "前置条件：分片 mp4 头里只有首个 GOP 的帧数"
+
+    vw = VideoWriter("rtmp://x/live/y", video_dir)
+    vw._segments = [_seg("main_1000.mp4", 900, 1000, 5000)]
+    vw._remux_segments_to_plain_mp4()
+
+    assert vw._segments[0]["remuxed"] is True
+    assert nb_frames(src) == 50
+    assert sorted(p.name for p in video_dir.glob("main_*")) == ["main_1000.mp4"]

@@ -136,6 +136,7 @@ Not in scope:
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import threading
@@ -172,6 +173,13 @@ class VideoWriter:
         15 s is chosen so a slow RTMP handshake still falls inside the
         rw_timeout budget and gets retried, but any genuine packet ingestion
         is well past it.
+    remux_on_stop:
+        After ``stop()``, losslessly remux each recorded segment from the
+        fragmented mp4 ffmpeg wrote into a plain mp4, replacing it under the
+        same name (see ``_remux_segments_to_plain_mp4``). Default on.
+    remux_timeout_s:
+        Total wall budget for that remux across all segments; segments that
+        don't fit stay fragmented.
     """
 
     def __init__(
@@ -183,6 +191,8 @@ class VideoWriter:
         success_min_seconds: float = 15.0,
         probesize: str = "20M",
         analyzeduration: str = "10M",
+        remux_on_stop: bool = True,
+        remux_timeout_s: float = 20.0,
     ):
         self.source_url = source_url
         self.output_dir = Path(output_dir)
@@ -198,6 +208,14 @@ class VideoWriter:
         # 空字符串 = 不显式传该 flag(用 ffmpeg 默认)。
         self._probesize = probesize
         self._analyzeduration = analyzeduration
+        # 收尾重封装。录制用分片 mp4（frag_keyframe，ffmpeg 被杀时已写分片仍
+        # 可读），但分片 mp4 的 moov 只登记第一个 GOP —— DJI Dock 30fps / 1s GOP
+        # 下 nb_frames=30，OpenCV 读 30 帧就停。stop() 时把每段 ``-c copy`` 重封装
+        # 成普通 mp4 并原子覆盖原文件（见 _remux_segments_to_plain_mp4）。
+        # remux_timeout_s 是所有段合计的预算：stop() 跑在 docker stop 的 40s
+        # 宽限内，超预算的段保留分片文件。
+        self._remux_on_stop = remux_on_stop
+        self._remux_timeout_s = remux_timeout_s
 
         self._proc: Optional[subprocess.Popen] = None
         self._stderr_log = None
@@ -301,6 +319,10 @@ class VideoWriter:
                     pass
                 self._stderr_log = None
 
+        # 所有段的锚点 / 改名都已落定，最后才重封装：定锚用的是分片文件的时长
+        # （exit_wall − duration），重封装后容器时长会略变（实测 −270ms），不能
+        # 反过来影响锚点。
+        self._remux_segments_to_plain_mp4()
         self._write_timing()
 
     def _finalize_current_segment(self, exit_wall_ms: int) -> None:
@@ -916,6 +938,196 @@ class VideoWriter:
                         and self._segments[-1]["file"] == current_filename):
                     self._segments[-1]["had_any_frames"] = True
         self._rename_to_first_frame_time(current_filename, first_frame_wall_ms)
+
+    # ------------------------------------------------------------------
+    # Remux fragmented → plain mp4 (in place) at stop()
+    # ------------------------------------------------------------------
+
+    _REMUX_TMP_SUFFIX = ".remux.tmp"
+
+    def _remux_segments_to_plain_mp4(self) -> None:
+        """Rewrite every recorded segment as a plain (non-fragmented) mp4,
+        replacing the fragmented file under the same name.
+
+        Why: recording uses ``-movflags frag_keyframe`` so a killed ffmpeg
+        still leaves a readable file, but a fragmented mp4's ``moov`` only
+        indexes the first GOP. Header-driven readers (OpenCV) then see
+        ``nb_frames == <first GOP>`` (30 for DJI Dock 3) and stop there
+        (2026-12-01 report). ``ffmpeg -c copy -movflags +faststart`` rebuilds
+        a complete sample table without re-encoding; frame PTS are unchanged
+        (verified on a real recording), so the first-frame anchor still holds.
+
+        Runs only from ``stop()`` — never from the mid-flight reconnect path,
+        where a multi-second remux would delay the reconnect and lose live
+        video. Earlier segments of a multi-segment flight are therefore
+        remuxed here too.
+
+        Best-effort, never a downgrade: any failure (ffmpeg missing / non-zero
+        / timeout / output fails verification / budget exhausted) leaves the
+        original fragmented file untouched and logs a WARNING. Each segment
+        gets ``remuxed: bool`` in ``main.timing.json``.
+        """
+        if not self._remux_on_stop:
+            return
+        if self._proc is not None and self._proc.poll() is None:
+            # SIGKILL 后仍没退（内核 D 状态）：文件可能还在被写，替换会丢数据。
+            logger.warning(
+                "ffmpeg still alive after stop(); skipping mp4 remux — "
+                "segments stay fragmented"
+            )
+            return
+        with self._state_lock:
+            segs = [s for s in self._segments if s.get("had_any_frames")]
+        if not segs:
+            return
+
+        deadline = time.monotonic() + self._remux_timeout_s
+        for seg in segs:
+            remaining = deadline - time.monotonic()
+            if remaining < 1.0:
+                logger.warning(
+                    "mp4 remux budget ({}s) exhausted; video/{} stays "
+                    "fragmented (fix by hand: ffmpeg -i IN -c copy "
+                    "-movflags +faststart OUT)",
+                    self._remux_timeout_s, seg["file"],
+                )
+                seg["remuxed"] = False
+                continue
+            try:
+                seg["remuxed"] = self._remux_one(seg, remaining)
+            except Exception:
+                # 收尾路径上任何异常都不能冒出去打断 stop() / manifest 落盘。
+                logger.exception(
+                    "mp4 remux raised for video/{}; keeping fragmented file",
+                    seg["file"],
+                )
+                seg["remuxed"] = False
+
+    def _remux_one(self, seg: dict, timeout_s: float) -> bool:
+        """Remux one segment to ``<name>.remux.tmp``, verify, atomically
+        replace. Returns True iff the on-disk file is now a plain mp4."""
+        src = self.output_dir / seg["file"]
+        if not src.exists():
+            return False
+        # 同目录 = 同文件系统，os.replace 才是原子的。扩展名不是 .mp4，
+        # 避免半成品被下游当成视频，所以命令里要显式 -f mp4。
+        tmp = src.with_name(src.name + self._REMUX_TMP_SUFFIX)
+        cmd = [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(src),
+            "-map", "0",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            str(tmp),
+        ]
+        t0 = time.monotonic()
+        try:
+            with open(self.output_dir / "main.ffmpeg.log", "a") as log:
+                log.write(f"\n=== remux to plain mp4 (file={seg['file']}) ===\n")
+                log.flush()
+                # 注意：不能把"stderr 无输出"当成功条件 —— 录制尾部分片常被截断，
+                # ffmpeg 会打 "partial file" 之类的错但 rc=0、产物可用。
+                result = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=log,
+                    timeout=timeout_s,
+                )
+        except FileNotFoundError:
+            logger.warning(
+                "ffmpeg not in PATH; video/{} stays fragmented", seg["file"])
+            self._unlink_quiet(tmp)
+            return False
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "mp4 remux of video/{} timed out (>{:.0f}s); keeping "
+                "fragmented file", seg["file"], timeout_s,
+            )
+            self._unlink_quiet(tmp)
+            return False
+
+        if result.returncode != 0:
+            logger.warning(
+                "mp4 remux of video/{} failed (ffmpeg rc={}; see "
+                "main.ffmpeg.log); keeping fragmented file",
+                seg["file"], result.returncode,
+            )
+            self._unlink_quiet(tmp)
+            return False
+
+        reason = self._remux_reject_reason(tmp, seg.get("duration_ms"))
+        if reason is not None:
+            logger.warning(
+                "mp4 remux of video/{} rejected ({}); keeping fragmented file",
+                seg["file"], reason,
+            )
+            self._unlink_quiet(tmp)
+            return False
+
+        try:
+            os.replace(tmp, src)
+        except OSError:
+            logger.exception(
+                "failed to replace video/{} with remuxed copy; keeping "
+                "fragmented file", seg["file"],
+            )
+            self._unlink_quiet(tmp)
+            return False
+        logger.info(
+            "video/{} remuxed to plain mp4 in {:.1f}s",
+            seg["file"], time.monotonic() - t0,
+        )
+        return True
+
+    def _remux_reject_reason(
+        self, tmp: Path, orig_duration_ms: Optional[int],
+    ) -> Optional[str]:
+        """Verify the remuxed file before it replaces the original. Returns a
+        human-readable reason to reject, or None if it is safe to swap in."""
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            return "no output file"
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=nb_frames:format=duration",
+                    "-of", "default=nw=1",
+                    str(tmp),
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            return f"cannot verify output ({type(e).__name__})"
+        if probe.returncode != 0:
+            return f"ffprobe rc={probe.returncode} on output"
+        fields: dict[str, str] = {}
+        for line in str(probe.stdout).splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                fields[key.strip()] = value.strip()
+        try:
+            nb_frames = int(fields["nb_frames"])
+            duration_ms = int(float(fields["duration"]) * 1000)
+        except (KeyError, ValueError):
+            return f"unparseable ffprobe output {str(probe.stdout)[:80]!r}"
+        if nb_frames <= 0 or duration_ms <= 0:
+            return f"output has nb_frames={nb_frames} duration={duration_ms}ms"
+        if orig_duration_ms:
+            # 分片文件头里的时长本来就比真实帧范围略长（实测 +270ms），尾部被
+            # 截断的分片还会再丢最多一个 GOP，所以只拦"明显丢数据"。
+            tolerance_ms = max(2000, int(orig_duration_ms * 0.02))
+            if duration_ms < orig_duration_ms - tolerance_ms:
+                return (
+                    f"output duration {duration_ms}ms much shorter than "
+                    f"original {orig_duration_ms}ms"
+                )
+        return None
+
+    @staticmethod
+    def _unlink_quiet(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("failed to delete temp file {}", path)
 
     def _probe_duration_ms(self, file_path: Path) -> Optional[int]:
         """Call ``ffprobe`` to get the container duration in milliseconds.

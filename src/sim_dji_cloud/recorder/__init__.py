@@ -178,6 +178,11 @@ class Recorder:
                         vw._probesize = vcfg["ffmpeg_probesize"]
                     if vcfg.get("ffmpeg_analyzeduration") and hasattr(vw, "_analyzeduration"):
                         vw._analyzeduration = vcfg["ffmpeg_analyzeduration"]
+                    # 收尾重封装（分片 mp4 → 普通 mp4，同名覆盖）开关 / 总预算。
+                    if vcfg.get("remux_on_stop") is not None and hasattr(vw, "_remux_on_stop"):
+                        vw._remux_on_stop = bool(vcfg["remux_on_stop"])
+                    if vcfg.get("remux_timeout_s") is not None and hasattr(vw, "_remux_timeout_s"):
+                        vw._remux_timeout_s = float(vcfg["remux_timeout_s"])
                     vw.start()
                     self._video_writer = vw
                     self._video_started_ms = started_ms

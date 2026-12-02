@@ -198,3 +198,37 @@ async def test_rename_updates_video_output_dir(tmp_path):
     assert not rec.flight_dir.name.startswith("pending_"), \
         f"Expected rename to have happened, got: {rec.flight_dir.name}"
     assert created[0].output_dir == rec.flight_dir / "video"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("video_extra, expected", [
+    ({}, (True, 20.0)),                                   # 缺省：不覆盖 writer 默认值
+    ({"remux_on_stop": False}, (False, 20.0)),            # 显式 false 必须生效（不能被当成"未配置"）
+    ({"remux_on_stop": True, "remux_timeout_s": 5}, (True, 5.0)),
+])
+async def test_remux_config_applied_to_writer(tmp_path, video_extra, expected):
+    """video.remux_on_stop / remux_timeout_s 透传到 VideoWriter（收尾把分片 mp4
+    重封装成普通 mp4 的开关 / 总预算）。"""
+    created = []
+
+    class RemuxAwareWriter(FakeVideoWriter):
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._remux_on_stop = True
+            self._remux_timeout_s = 20.0
+
+    def factory(url, out, args):
+        vw = RemuxAwareWriter(url, out, args)
+        created.append(vw)
+        return vw
+
+    cfg = _cfg(tmp_path, {"enabled": True,
+                          "source_url_override": "rtmp://srs/live/x",
+                          "ffmpeg_extra_args": [], **video_extra})
+    rec = Recorder(cfg, dock_sn="SN_DOCK", drone_sn=None, video_writer_factory=factory)
+    await rec.start_async_components()
+    await _drive_flight(rec)
+    await rec.finalize_and_close("auto_idle")
+
+    vw = created[0]
+    assert (vw._remux_on_stop, vw._remux_timeout_s) == expected

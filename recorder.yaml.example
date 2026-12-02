@@ -37,6 +37,11 @@ video:
   # 调大可让 ffmpeg 等够序列头再封装。默认 20M/10M；仍不够可继续加大（如 50M）。
   ffmpeg_probesize: "20M"
   ffmpeg_analyzeduration: "10M"
+  # 停止录制后把分片 mp4 无损重封装成普通 mp4 并同名覆盖（-c copy，不重编码）。
+  # 录制过程用分片 mp4 抗崩溃，但分片 mp4 文件头只登记首个 GOP 的帧数（DJI Dock
+  # 为 30），OpenCV 等按文件头读的工具只能读到前 30 帧。失败/超时则保留原分片文件。
+  remux_on_stop: true
+  remux_timeout_s: 20            # 所有视频段合计的重封装时间上限（秒）；docker stop 宽限为 40s
 
 flight_detection:
   record_steps: [0, 1, 2]        # dock flighttask_step_code ∈ 此集合时录制（0准备/1飞行/2作业后恢复）
