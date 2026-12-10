@@ -2182,3 +2182,133 @@ def test_remux_real_ffmpeg_fixes_nb_frames(tmp_path: Path):
     assert vw._segments[0]["remuxed"] is True
     assert nb_frames(src) == 50
     assert sorted(p.name for p in video_dir.glob("main_*")) == ["main_1000.mp4"]
+
+
+# ---------------------------------------------------------------------------
+# 中途切镜头（广角 ↔ 变焦）→ 录下来的 mp4 花屏一段
+#
+# 2026-12-02 生产录像：实时画面正常，mp4 在 171s–221s 整段花屏。那 50s 正好是
+# dock state 里 live_status.video_type wide→zoom→wide 的区间：DJI 切镜头时
+# 编码器换分辨率（960x720 → 1280x720），RTMP 中途发一个新的 AVC 序列头
+# (SPS/PPS)。mp4 的 avcC 只存开头那一份，`-c copy` 把新序列头丢了 → 切换后
+# 的帧全按旧 SPS 解 → 花屏，直到切回来。直播播放器（FLV/WebRTC）会跟着新
+# 序列头走，所以实时看不出问题。
+# 修法：输出侧加 `-bsf:v h264_mp4toannexb`，它把（含中途更新的）SPS/PPS 随
+# 每个关键帧写进码流（in-band），解码器就能跟上切换。
+# ---------------------------------------------------------------------------
+
+def test_cmd_carries_inband_param_set_bsf_as_output_option():
+    cmd = _cmd_for_source("rtmp://x/live/y")
+    assert "-bsf:v" in cmd, "录制命令必须带视频 bsf，否则中途换 SPS/PPS 会花屏"
+    b_idx = cmd.index("-bsf:v")
+    assert cmd[b_idx + 1] == "h264_mp4toannexb"
+    assert cmd.index("-i") < b_idx < len(cmd) - 1, "bsf 是输出选项：在 -i 之后、输出文件之前"
+
+
+def test_video_bsf_can_be_disabled():
+    """非 H.264 源（该 bsf 会让 ffmpeg 直接起不来）要能关掉。"""
+    vw = VideoWriter("rtmp://x/live/y", Path("/tmp/_vw_cmd_test"), video_bsf="")
+    assert "-bsf:v" not in vw._build_cmd("main_1.mp4")
+
+
+def _ffmpeg_major() -> int:
+    try:
+        out = subprocess.run(["ffmpeg", "-version"], capture_output=True,
+                             text=True, timeout=10).stdout
+        ver = out.split()[2]            # "7.1.5-0+deb13u1" / "n7.0.1" / "6.1.1-3ubuntu5"
+        return int(ver.lstrip("n").split(".")[0])
+    except Exception:
+        return 0
+
+
+def _has_libx264() -> bool:
+    try:
+        out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return "libx264" in out
+    except Exception:
+        return False
+
+
+def _make_lens_switch_flv(tmp_path: Path) -> Path:
+    """造一个中途换 AVC 序列头的 FLV：A(160x120) → B(320x240) → A，跟 DJI 切
+    镜头时 RTMP 上的形态一致（新序列头 tag + 后续帧不带 in-band SPS/PPS）。"""
+    import struct
+
+    def encode(name: str, size: str):
+        p = tmp_path / name
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+             "-i", f"testsrc2=s={size}:r=10:d=2", "-c:v", "libx264",
+             "-g", "10", "-bf", "0", "-pix_fmt", "yuv420p", str(p)],
+            check=True, timeout=25,
+        )
+        rows = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pos,size,flags", "-of", "csv=p=0", str(p)],
+            capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.split()
+        raw = p.read_bytes()
+        packets = []
+        for row in rows:
+            sz, pos, flags = row.split(",")[:3]
+            packets.append((raw[int(pos):int(pos) + int(sz)], "K" in flags))
+        i = raw.find(b"avcC")
+        (box_len,) = struct.unpack(">I", raw[i - 4:i])
+        return packets, raw[i + 4:i - 4 + box_len]
+
+    def tag(ts: int, body: bytes) -> bytes:
+        head = (bytes([9]) + len(body).to_bytes(3, "big")
+                + (ts & 0xFFFFFF).to_bytes(3, "big") + bytes([(ts >> 24) & 0xFF])
+                + b"\0\0\0")
+        return head + body + struct.pack(">I", len(head) + len(body))
+
+    a = encode("a.mp4", "160x120")
+    b = encode("b.mp4", "320x240")
+    out = tmp_path / "switch.flv"
+    with out.open("wb") as f:
+        f.write(b"FLV\x01\x01" + struct.pack(">I", 9) + b"\0\0\0\0")
+        ts = 0
+        for packets, avcc in (a, b, a):
+            f.write(tag(ts, b"\x17\x00\x00\x00\x00" + avcc))      # AVC sequence header
+            for data, key in packets:
+                f.write(tag(ts, (b"\x17" if key else b"\x27") + b"\x01\x00\x00\x00" + data))
+                ts += 100
+    return out
+
+
+def _decode_report(path: Path) -> tuple[int, set]:
+    """(解码告警/错误行数, 解出来的帧尺寸集合)。"""
+    err = subprocess.run(
+        ["ffmpeg", "-v", "info", "-i", str(path), "-vf", "showinfo", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=25,
+    ).stderr
+    import re
+    sizes = set(re.findall(r" s:(\d+x\d+)", err))
+    bad = [l for l in err.splitlines()
+           if "corrupt decoded frame" in l or "error while decoding" in l]
+    return len(bad), sizes
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None
+    or not _has_libx264() or _ffmpeg_major() < 7,
+    reason="needs real ffmpeg >= 7 (h264_mp4toannexb 才处理中途新序列头) + ffprobe + libx264",
+)
+def test_real_ffmpeg_mid_stream_sps_change_recording_decodes_clean(tmp_path: Path):
+    """真 ffmpeg：按录制同款命令录一个中途换 SPS/PPS 的流，录出的 mp4（以及
+    收尾重封装后的 mp4）必须零解码错误且两种分辨率都在。"""
+    src = _make_lens_switch_flv(tmp_path)
+    assert _decode_report(src) == (0, {"160x120", "320x240"}), "前置条件：源流本身是好的"
+
+    video_dir = tmp_path / "video"
+    vw = VideoWriter(str(src), video_dir)
+    subprocess.run(vw._build_cmd("main_1000.mp4"), check=True, timeout=25,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out = video_dir / "main_1000.mp4"
+    assert _decode_report(out) == (0, {"160x120", "320x240"})
+
+    vw._segments = [_seg("main_1000.mp4", 900, 1000, 6000)]
+    vw._remux_segments_to_plain_mp4()
+    assert vw._segments[0]["remuxed"] is True
+    assert _decode_report(out) == (0, {"160x120", "320x240"})

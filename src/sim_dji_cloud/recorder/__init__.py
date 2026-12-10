@@ -183,6 +183,10 @@ class Recorder:
                         vw._remux_on_stop = bool(vcfg["remux_on_stop"])
                     if vcfg.get("remux_timeout_s") is not None and hasattr(vw, "_remux_timeout_s"):
                         vw._remux_timeout_s = float(vcfg["remux_timeout_s"])
+                    # 视频 bsf（默认 h264_mp4toannexb：把切镜头时中途更新的 SPS/PPS
+                    # 带进 mp4）。显式配成 "" 可关掉（非 H.264 源）。
+                    if vcfg.get("ffmpeg_video_bsf") is not None and hasattr(vw, "_video_bsf"):
+                        vw._video_bsf = str(vcfg["ffmpeg_video_bsf"])
                     vw.start()
                     self._video_writer = vw
                     self._video_started_ms = started_ms

@@ -232,3 +232,35 @@ async def test_remux_config_applied_to_writer(tmp_path, video_extra, expected):
 
     vw = created[0]
     assert (vw._remux_on_stop, vw._remux_timeout_s) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("video_extra, expected", [
+    ({}, "h264_mp4toannexb"),                             # 缺省：不覆盖 writer 默认值
+    ({"ffmpeg_video_bsf": ""}, ""),                       # 显式空串 = 关掉（不能被当成"未配置"）
+    ({"ffmpeg_video_bsf": "hevc_mp4toannexb"}, "hevc_mp4toannexb"),
+])
+async def test_video_bsf_config_applied_to_writer(tmp_path, video_extra, expected):
+    """video.ffmpeg_video_bsf 透传到 VideoWriter（切镜头中途换 SPS/PPS 时不花屏
+    靠这个 bsf；非 H.264 源要能关掉）。"""
+    created = []
+
+    class BsfAwareWriter(FakeVideoWriter):
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._video_bsf = "h264_mp4toannexb"
+
+    def factory(url, out, args):
+        vw = BsfAwareWriter(url, out, args)
+        created.append(vw)
+        return vw
+
+    cfg = _cfg(tmp_path, {"enabled": True,
+                          "source_url_override": "rtmp://srs/live/x",
+                          "ffmpeg_extra_args": [], **video_extra})
+    rec = Recorder(cfg, dock_sn="SN_DOCK", drone_sn=None, video_writer_factory=factory)
+    await rec.start_async_components()
+    await _drive_flight(rec)
+    await rec.finalize_and_close("auto_idle")
+
+    assert created[0]._video_bsf == expected

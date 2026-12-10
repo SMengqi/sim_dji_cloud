@@ -180,6 +180,11 @@ class VideoWriter:
     remux_timeout_s:
         Total wall budget for that remux across all segments; segments that
         don't fit stay fragmented.
+    video_bsf:
+        Video bitstream filter applied to the copied stream. The default
+        ``h264_mp4toannexb`` carries mid-stream SPS/PPS changes (DJI lens
+        switch) into the mp4 so the recording doesn't turn to garbage after
+        the switch. ``""`` disables it (required for non-H.264 sources).
     """
 
     def __init__(
@@ -193,6 +198,7 @@ class VideoWriter:
         analyzeduration: str = "10M",
         remux_on_stop: bool = True,
         remux_timeout_s: float = 20.0,
+        video_bsf: str = "h264_mp4toannexb",
     ):
         self.source_url = source_url
         self.output_dir = Path(output_dir)
@@ -216,6 +222,15 @@ class VideoWriter:
         # 宽限内，超预算的段保留分片文件。
         self._remux_on_stop = remux_on_stop
         self._remux_timeout_s = remux_timeout_s
+        # 视频 bitstream filter（输出选项）。DJI 切镜头（广角 ↔ 变焦）时编码器
+        # 换分辨率，RTMP 中途发新的 AVC 序列头(SPS/PPS)；mp4 的 avcC 只存开头
+        # 那一份，纯 ``-c copy`` 会把新序列头丢掉 → 切换后的帧全按旧 SPS 解 →
+        # 花屏一整段，直到切回来（2026-12-02 生产：171s–221s，960x720 →
+        # 1280x720）。h264_mp4toannexb 会把（含中途更新的）SPS/PPS 随每个关键
+        # 帧写进码流，解码器即可跟上。需要 ffmpeg >= 7：6.1 的这个 bsf 不处理
+        # 中途的新序列头（加了无害，但修不了）。空字符串 = 不加（非 H.264 源
+        # 时该 bsf 会让 ffmpeg 直接启动失败，需关掉）。
+        self._video_bsf = video_bsf
 
         self._proc: Optional[subprocess.Popen] = None
         self._stderr_log = None
@@ -1247,6 +1262,8 @@ class VideoWriter:
                 "-reconnect_on_network_error", "1",
                 "-reconnect_delay_max", "2",
             ]
+        # 见 __init__ 里 _video_bsf 的说明：把中途更新的 SPS/PPS 带进码流。
+        bsf_args: list[str] = ["-bsf:v", self._video_bsf] if self._video_bsf else []
         return [
             "ffmpeg",
             "-y",
@@ -1263,6 +1280,7 @@ class VideoWriter:
             # muxer.
             "-map", "0:v", "-map", "0:a?",
             "-c", "copy",
+            *bsf_args,
             "-movflags", "+faststart+frag_keyframe",
             "-f", "mp4",
             # -progress on stdout + 0.1s stats_period: feeds the progress
